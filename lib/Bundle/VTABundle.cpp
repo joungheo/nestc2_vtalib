@@ -3295,11 +3295,15 @@ int8_t VTAEpilogueRef(const VTAEpilogue *E, int8_t x, const int8_t *tv) {
   for (int i = 0; i < E->n; i++) {
     const VTAEpiStep &s = E->s[i];
     switch (s.op) {
-    case VTA_EPI_ADD: v = (int32_t)(((uint32_t)v << s.b) + ((uint32_t)(int32_t)tv[s.a] << s.c)); break;
+    //#### JO changed (2026-11-15): ADD d (the tensor's multiplier, 0 = 1), MUL
+    case VTA_EPI_ADD:
+      v = (int32_t)(((uint32_t)v << s.b) + ((uint32_t)(int32_t)tv[s.a] << s.c) * (uint32_t)(s.d ? s.d : 1));
+      break;
     case VTA_EPI_RQ: v = epiRq(v, s.a, s.b, s.c, s.d); break;
     case VTA_EPI_CLIP: v = v < s.a ? s.a : v > s.b ? s.b : v; break;
     case VTA_EPI_SHL: v = (int32_t)((uint32_t)v << s.a); break;
     case VTA_EPI_LUT: v = E->lut[s.a][(uint8_t)v]; break;
+    case VTA_EPI_MUL: v = (int32_t)((uint32_t)v * (uint32_t)s.a); break;
     default: break;
     }
   }
@@ -3312,7 +3316,7 @@ int convolution_wo_tr_res(int8_t* input, int8_t *kernel, int32_t *bias, int8_t *
 // the arguments of convolution_wo_tr_res for E, or false
 static bool epiAsResidual(const VTAEpilogue &E, int *convShl, int *resShl, int *sumShr, int *sumRelu) {
   const VTAEpiStep *s = E.s;
-  if (E.n < 2 || s[0].op != VTA_EPI_ADD || s[0].a != 0 || !E.t[0] || s[1].op != VTA_EPI_RQ ||
+  if (E.n < 2 || s[0].op != VTA_EPI_ADD || s[0].a != 0 || !E.t[0] || (s[0].d != 0 && s[0].d != 1) || s[1].op != VTA_EPI_RQ ||
       (s[1].a != 2 && s[1].b != 0) || s[1].c != -128 || s[1].d != 127)
     return false;
   *convShl = s[0].b, *resShl = s[0].c, *sumShr = s[1].b, *sumRelu = 0;

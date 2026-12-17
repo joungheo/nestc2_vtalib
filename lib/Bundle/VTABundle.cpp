@@ -4043,10 +4043,15 @@ static void pushPoolMax(VTACommandHandle &cmdh, uint32_t idEVTA, const PoolMaxCo
   VTAPushALUOp(cmdh, h, &alu_poolmax, &ctx, 0);
 }
 
-static int maxpool_evta_run(int8_t *input, int8_t *output, int H, int W, int C, int K, int pad, int stride,
-                            VTACommandHandle vtaCmdH, uint32_t idEVTA) {
+//#### JO changed (2026-12-17, docs/evta_model_zoo.md, maxpool_evta2): the four pads on their own (padT / padL before,
+//#### padB / padR after: TF SAME pools pad only after, ceil-mode pools more after than before); was one pad for all
+//static int maxpool_evta_run(int8_t *input, int8_t *output, int H, int W, int C, int K, int pad, int stride,
+//                            VTACommandHandle vtaCmdH, uint32_t idEVTA) {
+static int maxpool_evta_run(int8_t *input, int8_t *output, int H, int W, int C, int K, int padT, int padL, int padB,
+                            int padR, int stride, VTACommandHandle vtaCmdH, uint32_t idEVTA) {
   const uint32_t ACC_HALF = 2048 / 2, INP_HALF = 2048 / 2;  // as conv_kernel (ACC_MEM_ENTRY, INP_MEM_ENTRY)
-  const int OH = (H + 2 * pad - K) / stride + 1, OW = (W + 2 * pad - K) / stride + 1;
+  //const int OH = (H + 2 * pad - K) / stride + 1, OW = (W + 2 * pad - K) / stride + 1;
+  const int OH = (H + padT + padB - K) / stride + 1, OW = (W + padL + padR - K) / stride + 1;
   // the largest tile (full rows first) whose input window and output fit one half of acc (and of inp)
   int ow = OW, oh = 0;
   for (; ow > 0; ow--) {
@@ -4077,7 +4082,8 @@ static int maxpool_evta_run(int8_t *input, int8_t *output, int H, int W, int C, 
     for (size_t t = 0; t < n; t++) {
       const Tile &T = tiles[g + t];
       int iw = (T.ow - 1) * stride + K, ih = (T.oh - 1) * stride + K;
-      int y0 = T.oy * stride - pad, x0 = T.ox * stride - pad;
+      //int y0 = T.oy * stride - pad, x0 = T.ox * stride - pad;
+      int y0 = T.oy * stride - padT, x0 = T.ox * stride - padL;
       int yb = std::max(0, -y0), xb = std::max(0, -x0);
       int ys = std::min(H, y0 + ih) - std::max(0, y0), xs = std::min(W, x0 + iw) - std::max(0, x0);
       VTADepPop(vtaCmdH, 2, 1);
@@ -4112,33 +4118,58 @@ static int maxpool_evta_run(int8_t *input, int8_t *output, int H, int W, int C, 
   return 0;
 }
 
+//#### JO changed (2026-12-17): maxpool_evta = maxpool_evta2 with the four pads equal (the code below was maxpool_evta's)
 int maxpool_evta(int8_t *input, int8_t *output, int N, int H, int W, int C, int KH, int KW, int pad_size,
                  int stride_size, void *vtaCmdH, uint32_t idEVTA) {
+  return maxpool_evta2(input, output, N, H, W, C, KH, KW, pad_size, pad_size, pad_size, pad_size, stride_size, vtaCmdH,
+                       idEVTA);
+}
+
+int maxpool_evta2(int8_t *input, int8_t *output, int N, int H, int W, int C, int KH, int KW, int padT, int padL,
+                  int padB, int padR, int stride_size, void *vtaCmdH, uint32_t idEVTA) {
   if (N != 1 || C % 16 || KH != KW) {
     printf("maxpool_evta: unsupported N %d C %d kernel %dx%d\n", N, C, KH, KW);
     return -1;
   }
   //#### JO added (2026-11-02): replay (cmd_queue.h ReplayBegin)
-  int32_t replayKey[] = {2, H, W, C, KH, pad_size, stride_size, (int32_t)idEVTA};
+  //int32_t replayKey[] = {2, H, W, C, KH, pad_size, stride_size, (int32_t)idEVTA};
+  int32_t replayKey[] = {2, H, W, C, KH, padT, stride_size, (int32_t)idEVTA, padL, padB, padR};
+  const int OHp = (H + padT + padB - KH) / stride_size + 1, OWp = (W + padL + padR - KW) / stride_size + 1;
   void *replayBufs[] = {input, output};
   int rc = 0;
   if (!VTAReplayBegin(vtaCmdH, replayKey, sizeof(replayKey), replayBufs, 2)) {
-    rc = maxpool_evta_run(input, output, H, W, C, KH, pad_size, stride_size, (VTACommandHandle)vtaCmdH, idEVTA);
+    rc = maxpool_evta_run(input, output, H, W, C, KH, padT, padL, padB, padR, stride_size, (VTACommandHandle)vtaCmdH, idEVTA);
     VTAReplayEnd(vtaCmdH, rc == 0);
   }
   //#### JO added (2026-11-02): EVTA_DUMP_CONV also writes the max pool outputs (compare with a fused conv + pool)
-  dumpConvOutput(output, (size_t)C * ((H + 2 * pad_size - KH) / stride_size + 1) * ((W + 2 * pad_size - KW) / stride_size + 1));
+  dumpConvOutput(output, (size_t)C * OHp * OWp);
   if (rc)
     printf("maxpool_evta: window does not fit the buffers (%dx%d, kernel %d, stride %d)\n", H, W, KH, stride_size);
   //#### EVTA_RES_CHECK=1: compare with the CPU maxpool (16-channel blocks as the batch)
   const char *e = getenv("EVTA_RES_CHECK");
   if (!rc && e && atoi(e) > 0) {
-    int OH = (H + 2 * pad_size - KH) / stride_size + 1, OW = (W + 2 * pad_size - KW) / stride_size + 1;
+    int OH = OHp, OW = OWp;
     size_t ni = (size_t)H * W * C, no = (size_t)OH * OW * C;
     VTABufferInvalidate(input, 0, ni);
     VTABufferInvalidate(output, 0, no);
     std::vector<int8_t> ref(no);
-    maxpool((int8_t *)VTABufferGetVirtAddr(input), ref.data(), C / 16, H, W, 16, KH, KW, pad_size, stride_size);
+    //maxpool((int8_t *)VTABufferGetVirtAddr(input), ref.data(), C / 16, H, W, 16, KH, KW, pad_size, stride_size);
+    {   // reference with the four pads (pad value 0, as the EVTA LOAD: the input is >= 0 wherever a pad is)
+      const int8_t *in = (const int8_t *)VTABufferGetVirtAddr(input);
+      for (int cb = 0; cb < C / 16; cb++)
+        for (int oy = 0; oy < OH; oy++)
+          for (int ox = 0; ox < OW; ox++)
+            for (int c = 0; c < 16; c++) {
+              int m = -128;
+              for (int dy = 0; dy < KH; dy++)
+                for (int dx = 0; dx < KW; dx++) {
+                  const int y = oy * stride_size - padT + dy, x = ox * stride_size - padL + dx;
+                  const int v = y < 0 || y >= H || x < 0 || x >= W ? 0 : in[(((size_t)cb * H + y) * W + x) * 16 + c];
+                  m = std::max(m, v);
+                }
+              ref[(((size_t)cb * OH + oy) * OW + ox) * 16 + c] = (int8_t)m;
+            }
+    }
     const int8_t *o = (const int8_t *)VTABufferGetVirtAddr(output);
     size_t bad = 0, first = no;
     for (size_t i = 0; i < no; i++)
@@ -4147,7 +4178,7 @@ int maxpool_evta(int8_t *input, int8_t *output, int N, int H, int W, int C, int 
           first = i;
         bad++;
       }
-    printf("EVTA_RES_CHECK maxpool %dx%dx%d k%d s%d p%d: %zu of %zu differ", H, W, C, KH, stride_size, pad_size, bad,
+    printf("EVTA_RES_CHECK maxpool %dx%dx%d k%d s%d p%d: %zu of %zu differ", H, W, C, KH, stride_size, padT, bad,
            no);
     if (bad)
       printf(" (first at %zu: evta %d, cpu %d)", first, o[first], ref[first]);
